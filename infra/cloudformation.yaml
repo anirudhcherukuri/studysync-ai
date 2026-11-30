@@ -1,0 +1,138 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  StudySync AI (Option A - AWS Free Tier): Amazon Linux 2023 EC2 Backend (FastAPI + SQLite)
+  and Amazon S3 Static Website Frontend (React + Vite).
+
+Parameters:
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Name of an existing EC2 KeyPair to enable SSH access (e.g. studysync-key)
+
+  InstanceType:
+    Type: String
+    Default: t2.micro
+    AllowedValues:
+      - t2.micro
+      - t3.micro
+    Description: Free Tier eligible EC2 instance type
+
+  FrontendBucketName:
+    Type: String
+    Description: Globally unique lowercase S3 bucket name for the React frontend (e.g. studysync-ai-frontend-yourname)
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Automatically resolves the latest Amazon Linux 2023 Free Tier AMI
+
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Optional email address for a $1 monthly AWS Budget alert (leave empty to skip)
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+
+Resources:
+  StudySyncSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: studysync-sg
+      GroupDescription: Allow SSH (22) and FastAPI Backend (8000)
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: SSH access
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          CidrIp: 0.0.0.0/0
+          Description: FastAPI backend API
+      Tags:
+        - Key: Name
+          Value: studysync-sg
+
+  StudySyncBackendInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      ImageId: !Ref LatestAmiId
+      SecurityGroupIds:
+        - !GetAtt StudySyncSecurityGroup.GroupId
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          dnf update -y
+          dnf install -y python3.11 python3.11-pip
+          mkdir -p /home/ec2-user/backend
+          chown -R ec2-user:ec2-user /home/ec2-user/backend
+      Tags:
+        - Key: Name
+          Value: studysync-backend
+
+  StudySyncFrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref FrontendBucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+      WebsiteConfiguration:
+        IndexDocument: index.html
+        ErrorDocument: index.html
+
+  StudySyncFrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StudySyncFrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: PublicReadGetObject
+            Effect: Allow
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub 'arn:aws:s3:::${StudySyncFrontendBucket}/*'
+
+  FreeTierBudget:
+    Type: AWS::Budgets::Budget
+    Condition: HasAlertEmail
+    Properties:
+      Budget:
+        BudgetName: StudySync-FreeTier-Guard
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: 1
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref AlertEmail
+
+Outputs:
+  BackendPublicIP:
+    Description: Public IPv4 address of the EC2 backend
+    Value: !GetAtt StudySyncBackendInstance.PublicIp
+
+  BackendHealthURL:
+    Description: FastAPI health check URL
+    Value: !Sub 'http://${StudySyncBackendInstance.PublicIp}:8000/api/health'
+
+  FrontendWebsiteURL:
+    Description: S3 static website URL for the React frontend
+    Value: !GetAtt StudySyncFrontendBucket.WebsiteURL
+
+  SSHCommand:
+    Description: SSH command to connect to the EC2 instance
+    Value: !Sub 'ssh -i ${KeyName}.pem ec2-user@${StudySyncBackendInstance.PublicIp}'
